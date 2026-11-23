@@ -29,6 +29,10 @@ vim.cmd("edit " .. vim.fn.fnamemodify("test/fixture/src/main.py", ":p"))
 
 if scenario == "linewise" then
 	select_lines(4, 6)
+elseif scenario == "visual-mode" then
+	-- Still in Visual mode: /selection has to see the live range, not the cursor line.
+	vim.api.nvim_win_set_cursor(0, { 4, 0 })
+	keys("V2j")
 elseif scenario == "charwise" then
 	vim.api.nvim_win_set_cursor(0, { 4, 4 })
 	keys("vll<Esc>")

@@ -89,6 +89,47 @@ local function clamp_char(buf, line, char)
 	return math.min(char, (text and #text or 0) + 1)
 end
 
+--- The Visual selection that is still open: reading it from the marks is not possible
+--- before Visual mode ends, so the anchor (`v`) and the cursor are compared directly.
+local function visual_range(buf)
+	local kind = vim.fn.mode():sub(1, 1)
+	if not VISUAL_MODES[kind] then
+		return nil
+	end
+	local anchor = vim.fn.getpos("v")
+	if anchor[2] == 0 then
+		return nil
+	end
+
+	local cursor = vim.api.nvim_win_get_cursor(0)
+	local first = { anchor[2], anchor[3] }
+	local last = { cursor[1], cursor[2] + 1 }
+	if last[1] < first[1] or (last[1] == first[1] and last[2] < first[2]) then
+		first, last = last, first
+	end
+
+	local start_char, end_line, end_char
+	if kind == "V" or kind == "S" then
+		-- Whole lines end at column 0 of the line after the block, so pi-selection reads
+		-- the true last line (it subtracts one for an end at character 1).
+		start_char = 1
+		end_line = last[1] + 1
+		end_char = 1
+	else
+		start_char = clamp_char(buf, first[1], first[2])
+		end_line = last[1]
+		end_char = clamp_char(buf, last[1], last[2] + 1)
+	end
+
+	return {
+		start_line = first[1],
+		start_char = start_char,
+		end_line = end_line,
+		end_char = end_char,
+		active_line = math.min(last[1], vim.api.nvim_buf_line_count(buf)),
+	}
+end
+
 --- The Visual selection the user last left: only the buffer and its changedtick are
 --- remembered. The '< and '> marks are read when the state is written, which is at most one
 --- debounce window later, so nothing can be captured from marks that are still being moved.
@@ -150,7 +191,10 @@ local function build()
 	local buf = vim.api.nvim_get_current_buf()
 	local path = vim.api.nvim_buf_get_name(buf)
 	local cwd = vim.fn.getcwd()
-	local selection, reason = held_range(buf)
+	local selection, reason = visual_range(buf)
+	if not selection then
+		selection, reason = held_range(buf)
+	end
 	log("write", {
 		file = path,
 		tick = vim.api.nvim_buf_get_changedtick(buf),
@@ -263,7 +307,7 @@ function M.status()
 	else
 		print("held: none")
 	end
-	local range = is_file_buffer(buf) and held_range(buf)
+	local range = is_file_buffer(buf) and (visual_range(buf) or held_range(buf))
 	print(("would write: %s"):format(range and ("lines %d..%d"):format(range.start_line, range.end_line) or "cursor line only"))
 end
 
