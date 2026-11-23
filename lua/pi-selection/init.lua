@@ -157,7 +157,9 @@ local function build()
 	end
 
 	local position = vim.api.nvim_win_get_cursor(0)
-	local line, char = position[1], position[2] + 1
+	-- A buffer that has not been loaded yet reports line 0; the schema is 1-based.
+	local line = math.max(position[1], 1)
+	local char = math.max(position[2], 0) + 1
 	return {
 		schema = "active-context-mcp/v1",
 		workspace = cwd,

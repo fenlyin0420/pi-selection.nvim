@@ -60,12 +60,11 @@ VS Code 扩展在非文件编辑器上会写一份 `file: null` 的状态；这�
 ## 测试
 
 ```bash
-./test/run.sh
+./test/run.sh      # headless：每种选区场景写出的状态文件 + 端到端喂给 /selection
+python3 test/live.py  # pty 里跑真实 nvim，验证 CursorMoved 等事件的写入路径
 ```
 
-headless Neovim 驱动每种选区场景并打印状态文件；`e2e` 场景把结果直接喂给 pi-selection 的
-`/selection` 处理函数，输出应当是一段带 `` ```python `` 的内联代码块。
-
-注意 headless Neovim 不投递 `CursorMoved`，所以场景末尾显式调用一次 `write()`；`ModeChanged`
-与 mark 捕获走的是真实事件。`e2e` 需要 `PI_SELECTION_ENTRY` 指向 pi-selection 的 `index.ts`，
+`run.sh` 里 headless Neovim 不投递 `CursorMoved`，所以场景末尾显式调一次 `write()`；`ModeChanged`
+和 mark 捕获走真实事件。`live.py` 补上事件路径：真实按键 → 状态文件 → 移出选区后回落 →
+退出后删除。`e2e` 场景需要 `PI_SELECTION_ENTRY` 指向 pi-selection 的 `index.ts`，
 默认 `~/projects/pi-selection/index.ts`。
