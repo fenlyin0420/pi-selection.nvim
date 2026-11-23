@@ -35,7 +35,7 @@ require("pi-selection").setup({
 ## 行为
 
 - `CursorMoved`、`BufEnter`、`BufWritePost`、`ModeChanged` 和三个 `TextChanged*` 事件触发写入，
-  10ms~ 去抖。
+  按 `debounce_ms` 去抖。
 - 离开 Visual 模式后选区**保持**，直到光标移出选区、文本改变、开始新的选区或进入别的 buffer。
   这样在 Neovim 里选完 `Esc`、再去 pi 敲 `/selection` 拿到的是刚才那几行，而不是光标行。
 - 行选（`V`）的结束位置记为最后一行的下一行第 1 列，pi-selection 会自行减一行。
