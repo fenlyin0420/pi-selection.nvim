@@ -68,48 +68,26 @@ local function clamp_char(buf, line, char)
 	return math.min(char, (text and #text or 0) + 1)
 end
 
---- The held selection is only still true while the buffer is untouched and the cursor sits
---- inside it; both are checked when the state is built, so a missed event cannot leak a
---- stale range into the file.
-local function current_held(buf)
-	if not held or held.buf ~= buf then
+--- The Visual selection the user last left: only the buffer and its changedtick are
+--- remembered. The '< and '> marks are read when the state is written, which is at most one
+--- debounce window later, so nothing can be captured from marks that are still being moved.
+local function held_range(buf)
+	if not held or held.buf ~= buf or vim.api.nvim_get_current_buf() ~= buf then
 		return nil
 	end
 	if vim.api.nvim_buf_get_changedtick(buf) ~= held.tick then
 		return nil
 	end
-	if vim.api.nvim_get_current_buf() ~= buf then
-		return nil
-	end
-	local line = vim.api.nvim_win_get_cursor(0)[1]
-	if line < held.start_line or line > held.active_line then
-		return nil
-	end
-	return held
-end
 
-local function drop_stale_held()
-	if held and not current_held(vim.api.nvim_get_current_buf()) then
-		held = nil
-	end
-end
-
---- Capture the visual selection Neovim has just left, from the '< and '> marks.
-local function capture_held(buf)
-	local kind = vim.fn.visualmode()
 	local start = vim.fn.getpos("'<")
 	local stop = vim.fn.getpos("'>")
 	if start[2] == 0 or stop[2] == 0 then
-		return
+		return nil
 	end
 
 	local start_line, stop_line = start[2], stop[2]
 	local start_char, stop_char
-	-- Where the cursor sits after the selection: the VS Code extension reports the active
-	-- end of the range.
-	local active_line = math.min(stop_line, vim.api.nvim_buf_line_count(buf))
-
-	if kind == "V" then
+	if held.kind == "V" then
 		-- Whole lines end at column 0 of the line after the block, so pi-selection reads
 		-- the true last line (it subtracts one for an end at character 1).
 		start_char = 1
@@ -120,9 +98,14 @@ local function capture_held(buf)
 		stop_char = clamp_char(buf, stop_line, stop[3] + 1)
 	end
 
-	held = {
-		buf = buf,
-		tick = vim.api.nvim_buf_get_changedtick(buf),
+	-- The range is only still the user's selection while the cursor sits inside it.
+	local active_line = math.min(stop_line - (held.kind == "V" and 1 or 0), vim.api.nvim_buf_line_count(buf))
+	local line = vim.api.nvim_win_get_cursor(0)[1]
+	if line < start_line or line > active_line then
+		return nil
+	end
+
+	return {
 		start_line = start_line,
 		start_char = start_char,
 		end_line = stop_line,
@@ -131,11 +114,19 @@ local function capture_held(buf)
 	}
 end
 
+local function remember_selection(buf)
+	held = {
+		buf = buf,
+		kind = vim.fn.visualmode(),
+		tick = vim.api.nvim_buf_get_changedtick(buf),
+	}
+end
+
 local function build()
 	local buf = vim.api.nvim_get_current_buf()
 	local path = vim.api.nvim_buf_get_name(buf)
 	local cwd = vim.fn.getcwd()
-	local selection = current_held(buf)
+	local selection = held_range(buf)
 
 	if selection then
 		local line = selection.active_line
@@ -199,7 +190,6 @@ function M.write()
 		-- nothing about the file you are working on: keep the previous state.
 		return
 	end
-	drop_stale_held()
 	write_state(build())
 end
 
@@ -225,9 +215,23 @@ local function remove_state()
 	end
 end
 
+--- What the plugin would write right now, for diagnosing "it shows the wrong lines".
 function M.status()
 	local path = M.state_path()
 	print(("pi-selection: %s (%s)"):format(path, uv.fs_stat(path) and "written" or "missing"))
+
+	local buf = vim.api.nvim_get_current_buf()
+	print(("buffer: %s buftype=%q"):format(vim.api.nvim_buf_get_name(buf), vim.bo[buf].buftype))
+	print(("cursor: %s"):format(vim.inspect(vim.api.nvim_win_get_cursor(0))))
+	print(("marks: '< %s '> %s"):format(vim.inspect(vim.fn.getpos("'<")), vim.inspect(vim.fn.getpos("'>"))))
+	if held then
+		print(("held: buf=%d kind=%q tick=%d (buffer tick %d)"):format(
+			held.buf, held.kind, held.tick, vim.api.nvim_buf_get_changedtick(buf)))
+	else
+		print("held: none")
+	end
+	local range = is_file_buffer(buf) and held_range(buf)
+	print(("would write: %s"):format(range and ("lines %d..%d"):format(range.start_line, range.end_line) or "cursor line only"))
 end
 
 function M.setup(opts)
@@ -243,8 +247,9 @@ function M.setup(opts)
 	on({ "CursorMoved", "CursorMovedI", "BufEnter", "BufWritePost" }, schedule)
 
 	on({ "TextChanged", "TextChangedI", "TextChangedP" }, function()
-		-- Handled by the changedtick check too; clearing here keeps the next write cheap.
-		held = nil
+		-- held_range() invalidates a range whose buffer changed via changedtick, so an edit
+		-- only needs a rewrite here. Clearing `held` outright would drop a selection held in
+		-- another buffer, and terminal output raises TextChanged constantly.
 		schedule()
 	end)
 
@@ -264,7 +269,7 @@ function M.setup(opts)
 		-- is readable right here; deferring would let the next keystrokes shift it.
 		local buf = vim.api.nvim_get_current_buf()
 		if is_file_buffer(buf) then
-			capture_held(buf)
+			remember_selection(buf)
 			schedule()
 		end
 	end)
