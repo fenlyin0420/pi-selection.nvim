@@ -12,6 +12,8 @@ local uv = vim.uv or vim.loop
 local DEFAULTS = {
 	-- Coalesce bursts of cursor moves before touching the filesystem.
 	debounce_ms = 100,
+	-- Append every decision to <state dir>/pi-selection.log, for reporting a wrong range.
+	debug = false,
 	-- Override the state file path (tests, or a second state file of your own).
 	state_file = nil,
 }
@@ -44,6 +46,25 @@ local function iso_now()
 	return os.date("!%Y-%m-%dT%H:%M:%S.000Z")
 end
 
+--- Append one JSON line to the diagnostic log when `debug` is on.
+local function log(event, fields)
+	if not config.debug then
+		return
+	end
+	local path = vim.fs.joinpath(vim.fs.dirname(M.state_path()), "pi-selection.log")
+	if (uv.fs_stat(path) or {}).size and uv.fs_stat(path).size > 256 * 1024 then
+		uv.fs_unlink(path)
+	end
+	fields.event = event
+	fields.at = iso_now()
+	local fd = uv.fs_open(path, "a", 420)
+	if not fd then
+		return
+	end
+	uv.fs_write(fd, vim.json.encode(fields) .. "\n", -1)
+	uv.fs_close(fd)
+end
+
 local function relative_to(root, file)
 	root = root:gsub("/+$", "")
 	if root == "" then
@@ -72,17 +93,20 @@ end
 --- remembered. The '< and '> marks are read when the state is written, which is at most one
 --- debounce window later, so nothing can be captured from marks that are still being moved.
 local function held_range(buf)
-	if not held or held.buf ~= buf or vim.api.nvim_get_current_buf() ~= buf then
-		return nil
+	if not held then
+		return nil, "no selection recorded"
+	end
+	if held.buf ~= buf or vim.api.nvim_get_current_buf() ~= buf then
+		return nil, "recorded for another buffer"
 	end
 	if vim.api.nvim_buf_get_changedtick(buf) ~= held.tick then
-		return nil
+		return nil, "buffer changed since the selection"
 	end
 
 	local start = vim.fn.getpos("'<")
 	local stop = vim.fn.getpos("'>")
 	if start[2] == 0 or stop[2] == 0 then
-		return nil
+		return nil, "marks empty"
 	end
 
 	local start_line, stop_line = start[2], stop[2]
@@ -102,7 +126,7 @@ local function held_range(buf)
 	local active_line = math.min(stop_line - (held.kind == "V" and 1 or 0), vim.api.nvim_buf_line_count(buf))
 	local line = vim.api.nvim_win_get_cursor(0)[1]
 	if line < start_line or line > active_line then
-		return nil
+		return nil, ("cursor on line %d is outside %d..%d"):format(line, start_line, active_line)
 	end
 
 	return {
@@ -126,7 +150,16 @@ local function build()
 	local buf = vim.api.nvim_get_current_buf()
 	local path = vim.api.nvim_buf_get_name(buf)
 	local cwd = vim.fn.getcwd()
-	local selection = held_range(buf)
+	local selection, reason = held_range(buf)
+	log("write", {
+		file = path,
+		tick = vim.api.nvim_buf_get_changedtick(buf),
+		cursor = vim.api.nvim_win_get_cursor(0),
+		marks = { vim.fn.getpos("'<"), vim.fn.getpos("'>") },
+		held = held and { buf = held.buf, kind = held.kind, tick = held.tick } or vim.NIL,
+		reason = reason or vim.NIL,
+	})
+
 
 	if selection then
 		local line = selection.active_line
@@ -256,6 +289,7 @@ function M.setup(opts)
 	on("ModeChanged", function()
 		local old_mode = (vim.v.event or {}).old_mode
 		local new_mode = (vim.v.event or {}).new_mode
+		log("mode", { old = old_mode, new = new_mode })
 		if is_visual(new_mode) then
 			-- A new selection is being made: forget the previous one.
 			held = nil

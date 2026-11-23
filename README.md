@@ -29,7 +29,15 @@ lazy.nvim，指向本地目录：
 require("pi-selection").setup({
   debounce_ms = 100,     -- 光标/文本变化的合并窗口
   state_file = nil,      -- 覆盖状态文件路径（测试用）
+  debug = false,         -- 把每次写入的判定追加到 <状态目录>/pi-selection.log
 })
+```
+
+`:PiSelection` 打印此刻的判定（当前 buffer、光标、mark、记录的选区、按此会写出的行号范围），
+排查「行号不对」时先看它；`debug = true` 时还要看日志：
+
+```bash
+cat /tmp/active-context-mcp/pi-selection.log | tail -20
 ```
 
 ## 行为
