@@ -1,0 +1,281 @@
+-- Publish the active Neovim buffer, cursor and visual selection to the state file that
+-- pi-selection (`/selection`) and `active-context-mcp` read:
+--   <tmpdir>/active-context-mcp/active-context.json
+--
+-- Schema `active-context-mcp/v1`, everything 1-based (characters too, as the VS Code
+-- extension reports them). Whichever editor writes last owns the file.
+
+local M = {}
+
+local uv = vim.uv or vim.loop
+
+local DEFAULTS = {
+	-- Coalesce bursts of cursor moves before touching the filesystem.
+	debounce_ms = 100,
+	-- Override the state file path (tests, or a second state file of your own).
+	state_file = nil,
+}
+
+local config = vim.tbl_extend("force", DEFAULTS, {})
+local timer
+local last_updated_at
+-- A visual selection survives leaving Visual mode until the cursor moves out of it, the
+-- buffer changes, another selection starts, or another buffer is entered.
+local held
+
+local VISUAL_MODES = { v = true, V = true, ["\22"] = true, s = true, S = true, ["\19"] = true }
+
+local function is_visual(mode)
+	return VISUAL_MODES[(mode or ""):sub(1, 1)] == true
+end
+
+local function is_file_buffer(buf)
+	return vim.bo[buf].buftype == "" and vim.api.nvim_buf_get_name(buf) ~= ""
+end
+
+function M.state_path()
+	if config.state_file then
+		return config.state_file
+	end
+	return vim.fs.joinpath(uv.os_tmpdir(), "active-context-mcp", "active-context.json")
+end
+
+local function iso_now()
+	return os.date("!%Y-%m-%dT%H:%M:%S.000Z")
+end
+
+local function relative_to(root, file)
+	root = root:gsub("/+$", "")
+	if root == "" then
+		return nil
+	end
+	if file:sub(1, #root + 1) == root .. "/" then
+		return file:sub(#root + 2)
+	end
+	return nil
+end
+
+local function line_text(buf, line)
+	local count = vim.api.nvim_buf_line_count(buf)
+	if line < 1 or line > count then
+		return nil
+	end
+	return (vim.api.nvim_buf_get_lines(buf, line - 1, line, false)[1])
+end
+
+local function clamp_char(buf, line, char)
+	local text = line_text(buf, line)
+	return math.min(char, (text and #text or 0) + 1)
+end
+
+--- The held selection is only still true while the buffer is untouched and the cursor sits
+--- inside it; both are checked when the state is built, so a missed event cannot leak a
+--- stale range into the file.
+local function current_held(buf)
+	if not held or held.buf ~= buf then
+		return nil
+	end
+	if vim.api.nvim_buf_get_changedtick(buf) ~= held.tick then
+		return nil
+	end
+	if vim.api.nvim_get_current_buf() ~= buf then
+		return nil
+	end
+	local line = vim.api.nvim_win_get_cursor(0)[1]
+	if line < held.start_line or line > held.active_line then
+		return nil
+	end
+	return held
+end
+
+local function drop_stale_held()
+	if held and not current_held(vim.api.nvim_get_current_buf()) then
+		held = nil
+	end
+end
+
+--- Capture the visual selection Neovim has just left, from the '< and '> marks.
+local function capture_held(buf)
+	local kind = vim.fn.visualmode()
+	local start = vim.fn.getpos("'<")
+	local stop = vim.fn.getpos("'>")
+	if start[2] == 0 or stop[2] == 0 then
+		return
+	end
+
+	local start_line, stop_line = start[2], stop[2]
+	local start_char, stop_char
+	-- Where the cursor sits after the selection: the VS Code extension reports the active
+	-- end of the range.
+	local active_line = math.min(stop_line, vim.api.nvim_buf_line_count(buf))
+
+	if kind == "V" then
+		-- Whole lines end at column 0 of the line after the block, so pi-selection reads
+		-- the true last line (it subtracts one for an end at character 1).
+		start_char = 1
+		stop_line = stop_line + 1
+		stop_char = 1
+	else
+		start_char = clamp_char(buf, start_line, start[3])
+		stop_char = clamp_char(buf, stop_line, stop[3] + 1)
+	end
+
+	held = {
+		buf = buf,
+		tick = vim.api.nvim_buf_get_changedtick(buf),
+		start_line = start_line,
+		start_char = start_char,
+		end_line = stop_line,
+		end_char = stop_char,
+		active_line = active_line,
+	}
+end
+
+local function build()
+	local buf = vim.api.nvim_get_current_buf()
+	local path = vim.api.nvim_buf_get_name(buf)
+	local cwd = vim.fn.getcwd()
+	local selection = current_held(buf)
+
+	if selection then
+		local line = selection.active_line
+		return {
+			schema = "active-context-mcp/v1",
+			workspace = cwd,
+			file = path,
+			relativeFile = relative_to(cwd, path) or vim.NIL,
+			cursor = { line = line, character = clamp_char(buf, line, selection.end_char) },
+			activeLineText = line_text(buf, line) or vim.NIL,
+			selection = {
+				startLine = selection.start_line,
+				startCharacter = selection.start_char,
+				endLine = selection.end_line,
+				endCharacter = selection.end_char,
+			},
+			updatedAt = iso_now(),
+		}
+	end
+
+	local position = vim.api.nvim_win_get_cursor(0)
+	local line, char = position[1], position[2] + 1
+	return {
+		schema = "active-context-mcp/v1",
+		workspace = cwd,
+		file = path,
+		relativeFile = relative_to(cwd, path) or vim.NIL,
+		cursor = { line = line, character = char },
+		activeLineText = line_text(buf, line) or vim.NIL,
+		-- An empty range: pi-selection falls back to the cursor line.
+		selection = { startLine = line, startCharacter = char, endLine = line, endCharacter = char },
+		updatedAt = iso_now(),
+	}
+end
+
+local function write_state(state)
+	local path = M.state_path()
+	vim.fn.mkdir(vim.fs.dirname(path), "p")
+
+	local payload = vim.json.encode(state) .. "\n"
+	local tmp = ("%s.%d.tmp"):format(path, uv.os_getpid())
+	local fd = uv.fs_open(tmp, "w", 420)
+	if not fd then
+		return false
+	end
+	uv.fs_write(fd, payload, 0)
+	uv.fs_close(fd)
+	uv.fs_rename(tmp, path)
+
+	last_updated_at = state.updatedAt
+	return true
+end
+
+--- Write the current editor state now.
+function M.write()
+	local buf = vim.api.nvim_get_current_buf()
+	if not is_file_buffer(buf) then
+		-- A terminal or scratch buffer (the pi pane itself, a floating terminal) says
+		-- nothing about the file you are working on: keep the previous state.
+		return
+	end
+	drop_stale_held()
+	write_state(build())
+end
+
+local function schedule()
+	timer:stop()
+	timer:start(config.debounce_ms, 0, vim.schedule_wrap(M.write))
+end
+
+local function remove_state()
+	local path = M.state_path()
+	local fd = uv.fs_open(path, "r", 438)
+	if not fd then
+		return
+	end
+	local stat = uv.fs_fstat(fd)
+	local data = stat and uv.fs_read(fd, stat.size, 0) or nil
+	uv.fs_close(fd)
+
+	local ok, state = pcall(vim.json.decode, data or "")
+	-- Only remove the file if this session is still its owner.
+	if ok and state and state.updatedAt == last_updated_at then
+		uv.fs_unlink(path)
+	end
+end
+
+function M.status()
+	local path = M.state_path()
+	print(("pi-selection: %s (%s)"):format(path, uv.fs_stat(path) and "written" or "missing"))
+end
+
+function M.setup(opts)
+	config = vim.tbl_extend("force", DEFAULTS, opts or {})
+	timer = timer or uv.new_timer()
+
+	local group = vim.api.nvim_create_augroup("PiSelection", { clear = true })
+
+	local function on(events, callback)
+		vim.api.nvim_create_autocmd(events, { group = group, pattern = "*", callback = callback })
+	end
+
+	on({ "CursorMoved", "CursorMovedI", "BufEnter", "BufWritePost" }, schedule)
+
+	on({ "TextChanged", "TextChangedI", "TextChangedP" }, function()
+		-- Handled by the changedtick check too; clearing here keeps the next write cheap.
+		held = nil
+		schedule()
+	end)
+
+	on("ModeChanged", function()
+		local old_mode = (vim.v.event or {}).old_mode
+		local new_mode = (vim.v.event or {}).new_mode
+		if is_visual(new_mode) then
+			-- A new selection is being made: forget the previous one.
+			held = nil
+			return
+		end
+		if not is_visual(old_mode) then
+			-- Insert mode, operator pending, cmdline: there is no selection to capture.
+			return
+		end
+		-- Leaving Visual mode. Neovim has already moved the '< and '> marks, so the range
+		-- is readable right here; deferring would let the next keystrokes shift it.
+		local buf = vim.api.nvim_get_current_buf()
+		if is_file_buffer(buf) then
+			capture_held(buf)
+			schedule()
+		end
+	end)
+
+	on("VimLeavePre", remove_state)
+
+	vim.api.nvim_create_user_command("PiSelection", function()
+		M.write()
+		M.status()
+	end, { desc = "Write the Neovim editor state for pi-selection now" })
+
+	M.write()
+	return M
+end
+
+return M
