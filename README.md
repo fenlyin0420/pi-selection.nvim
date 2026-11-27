@@ -12,11 +12,11 @@ schema 为 `active-context-mcp/v1`，与 VS Code 扩展 `ysd.active-context-mcp`
 
 ## 安装
 
-lazy.nvim，指向本地目录：
+lazy.nvim：
 
 ```lua
 {
-  dir = vim.fn.expand("~/projects/pi-selection.nvim"),
+  "fenlyin0420/pi-selection.nvim",
   name = "pi-selection.nvim",
   lazy = false,
   opts = {},
